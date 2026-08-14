@@ -2,7 +2,7 @@
 ## Title: MislaidCuriosityCounter
 ## Notes: Counts Mislaid Curiosities collected during a delve run, including walk-over pickups from Dundun's Favor.
 ## Author: Senoy
-## Version: 1.0.0
+## Version: 1.1.0
 ## IconTexture: Interface\Icons\INV_Misc_Bag_10
 ## SavedVariables: MislaidCuriosityCounterDB
 

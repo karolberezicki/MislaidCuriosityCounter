@@ -16,7 +16,8 @@ local state = {
     lootWindowOpen = false, -- true between LOOT_READY/LOOT_OPENED and LOOT_CLOSED
     lastLootWindowTime = 0, -- GetTime() of the last loot-window event (incl. close)
     completedAt = nil,      -- GetTime() at SCENARIO_COMPLETED (end-of-run S2 blackout)
-    lastCountAt = 0,        -- GetTime() of the last counted pickup (S3 cross-check)
+    lastDirectCountAt = 0,  -- GetTime() of the last loot/contact count (gates the tracker fallback)
+    lastCurrencyCountAt = 0, -- GetTime() of the last tracker-based count (gates chunk messages)
     evalToken = 0,          -- latest-wins debounce token for delve re-evaluation
     pewContext = nil,       -- { initial, reload, at } from the last PLAYER_ENTERING_WORLD
 }
@@ -33,6 +34,7 @@ end
 local DB_DEFAULTS = {
     pos = { point = "CENTER", relPoint = "CENTER", x = 0, y = 200 },
     locked = false,      -- true = click-through (no dragging, no tooltip)
+    scale = 1,           -- frame scale multiplier, see /mcc scale (0.5 - 3)
     debug = false,       -- calibration logging, see /mcc debug
     countMode = "loot",  -- "loot" (loot window + chunk messages) | "currency" (tracker currency 3253)
     currentRun = nil,    -- { count, instanceMapID, seen = {guid=true}, startedAt }
@@ -53,10 +55,17 @@ local MISLAID_OBJECT_IDS = {
 -- do not exist on this client are harmless (they simply never match). To
 -- extend: /mcc debug prints the itemID of everything you self-loot in a delve.
 local CHUNK_ITEM_IDS = {
-    [228071] = true, -- Chunk of Companion Experience
-    [228072] = true, -- quality variant (presumed)
-    [228073] = true, -- quality variant
+    [228071] = true, -- Chunk of Companion Experience (TWW)
+    [228072] = true, -- TWW quality variant (presumed)
+    [228073] = true, -- TWW quality variant
+    [254757] = true, -- Chunk of Companion Experience (Midnight, live in 12.1)
 }
+
+-- Fallback for chunk variants not in the table above: the display name inside
+-- the loot link is matched for this substring (covers "Chunk of Companion
+-- Experience" in every quality plus "Modest Chunk of ..."). English clients
+-- only — other locales rely on the ID table.
+local CHUNK_NAME_SUBSTRING = "Companion Experience"
 
 -- Hidden server tracker "EVERGREEN Delves - Tracker - Mislaid Curiosity -
 -- Weekly Cap". Increments when curiosities are looted (weekly-capped, possibly
@@ -76,6 +85,11 @@ local LOOT_WINDOW_SUPPRESS_SECONDS = 2.5
 -- Blackout for chunk messages right after the delve completes, in case the
 -- end-of-run ceremony ever pushes chunk items windowlessly.
 local COMPLETION_SUPPRESS_SECONDS = 5
+
+-- One pickup can announce itself through two channels (chunk loot message AND
+-- tracker currency tick) in either order. Whichever lands first counts; the
+-- other is ignored if it arrives within this window.
+local CROSS_SIGNAL_DEDUP_SECONDS = 3
 
 -- Restoring a run after /reload or relog only applies when the PEW flags are
 -- fresher than this. Anything older means a normal entry, which always resets.
@@ -115,6 +129,10 @@ local function InitDB()
     end
     if MislaidCuriosityCounterDB.countMode ~= "loot" and MislaidCuriosityCounterDB.countMode ~= "currency" then
         MislaidCuriosityCounterDB.countMode = "loot"
+    end
+    local scale = tonumber(MislaidCuriosityCounterDB.scale)
+    if not scale or scale < 0.5 or scale > 3 then
+        MislaidCuriosityCounterDB.scale = 1
     end
     if type(MislaidCuriosityCounterDB.currentRun) == "table" then
         local run = MislaidCuriosityCounterDB.currentRun
@@ -186,6 +204,13 @@ local function ApplyLock()
     uiFrame:EnableMouse(not db.locked)
 end
 
+local function ApplyScale()
+    -- Multiplies with the global UI scale; on heavily scaled-down UIs bump
+    -- this up via /mcc scale. Changing it can shift the frame slightly
+    -- (anchor offsets are in scaled units) — just drag it back.
+    uiFrame:SetScale(db.scale or 1)
+end
+
 local function CreateUI()
     uiFrame = CreateFrame("Frame", "MislaidCuriosityCounterFrame", UIParent)
     uiFrame:SetSize(64, 30)
@@ -232,6 +257,7 @@ local function CreateUI()
         GameTooltip:Hide()
     end)
 
+    ApplyScale()
     ApplyPosition()
     ApplyLock()
     UpdateDisplay()
@@ -315,7 +341,11 @@ local function AddCuriosity(source, key, amount)
         return
     end
     db.currentRun.count = db.currentRun.count + (amount or 1)
-    state.lastCountAt = GetTime()
+    if source == "currency" or source == "currency-fallback" then
+        state.lastCurrencyCountAt = GetTime()
+    else
+        state.lastDirectCountAt = GetTime()
+    end
     UpdateDisplay()
     DebugPrint("counted #" .. db.currentRun.count .. " via " .. source .. " (" .. tostring(key) .. ")")
 end
@@ -371,9 +401,14 @@ local function OnChatMsgLoot(text, ...)
     if senderGUID ~= GetPlayerGUID() then return end
     local itemID = tonumber(string.match(text, "item:(%d+)"))
     if not itemID then return end
-    if not CHUNK_ITEM_IDS[itemID] then
-        -- Calibration aid: discover new Midnight chunk itemIDs from here.
-        DebugPrint("self loot: item " .. itemID)
+    local linkName = string.match(text, "%[(.-)%]")
+    -- ID table first; the name fallback catches quality/patch variants that
+    -- are not in the table yet (English clients).
+    local isChunk = CHUNK_ITEM_IDS[itemID]
+        or (linkName and string.find(linkName, CHUNK_NAME_SUBSTRING, 1, true) ~= nil)
+    if not isChunk then
+        -- Calibration aid: discover new chunk itemIDs from here.
+        DebugPrint("self loot: item " .. itemID .. (linkName and (" [" .. linkName .. "]") or ""))
         return
     end
     -- Trust the open-window flag only while loot events keep it fresh: if a
@@ -389,23 +424,40 @@ local function OnChatMsgLoot(text, ...)
         DebugPrint("chunk " .. itemID .. " suppressed (completion ceremony)")
         return
     end
+    if (GetTime() - state.lastCurrencyCountAt) < CROSS_SIGNAL_DEDUP_SECONDS then
+        DebugPrint("chunk " .. itemID .. " suppressed (already counted via tracker)")
+        return
+    end
     AddCuriosity("contact", itemID)
 end
 
--- S3: hidden tracker currency. Debug cross-check in loot mode (including a
--- missed-pickup warning when the server counted something we did not — the
--- main tool for discovering unknown Midnight object/item IDs), or the actual
--- counting source in currency mode.
+-- S3: hidden tracker currency. In the default loot mode it is a self-healing
+-- FALLBACK: when the server counted a curiosity but no loot window or chunk
+-- message matched within the dedup window (unknown object/item ID, or the
+-- pickup produced no client loot event at all), the tick itself is counted.
+-- In currency mode it is the only counting source.
 local function OnCurrencyUpdate(currencyID, quantity, quantityChange)
     if not state.inDelve then return end
     if not (CanAccess(currencyID) and CanAccess(quantityChange)) then return end
-    if currencyID ~= CURIOSITY_TRACKER_CURRENCY then return end
-    if type(quantityChange) ~= "number" or quantityChange <= 0 then return end
+    if type(quantityChange) ~= "number" then return end
+    if currencyID ~= CURIOSITY_TRACKER_CURRENCY then
+        -- Calibration aid: reveals whether Midnight moved the tracker to a
+        -- different currency ID (or grants companion XP as a currency).
+        if quantityChange ~= 0 then
+            DebugPrint("currency " .. tostring(currencyID) .. " change " .. quantityChange
+                .. " (total " .. tostring(quantity) .. ")")
+        end
+        return
+    end
+    if quantityChange <= 0 then return end
     DebugPrint("tracker currency +" .. quantityChange .. " (total " .. tostring(quantity) .. ")")
     if db.countMode == "currency" then
         AddCuriosity("currency", currencyID, quantityChange)
-    elseif db.debug and (GetTime() - state.lastCountAt) > 1.5 then
-        Print("|cffff6600pickup NOT counted|r — the server tracker ticked but no loot/contact signal matched. Likely an unknown object/item ID; check the /mcc debug lines above.")
+    elseif (GetTime() - state.lastDirectCountAt) >= CROSS_SIGNAL_DEDUP_SECONDS then
+        AddCuriosity("currency-fallback", currencyID, quantityChange)
+        DebugPrint("no loot/contact signal preceded this tick — counted via tracker fallback (unknown item/object ID? check the lines above)")
+    else
+        DebugPrint("tracker tick matches a pickup already counted")
     end
 end
 
@@ -427,6 +479,7 @@ local function ShowStatus()
         .. ", instanceMapID " .. tostring(instanceMapID)
         .. ", IsPartyWalkIn " .. tostring(walkIn) .. ")")
     print("  Mode: |cffffff00" .. db.countMode .. "|r"
+        .. "   Scale: |cffffff00" .. (db.scale or 1) .. "|r"
         .. "   Debug: " .. (db.debug and "|cff00ff00on|r" or "|cff888888off|r")
         .. "   Frame: " .. (db.locked and "|cffffff00locked|r" or "|cff00ff00unlocked|r"))
 end
@@ -437,6 +490,7 @@ local function PrintUsage()
     print("  |cffffff00/mcc reset|r — reset the counter for this run")
     print("  |cffffff00/mcc debug|r — toggle calibration logging (loot sources, itemIDs, tracker currency)")
     print("  |cffffff00/mcc lock|r / |cffffff00unlock|r — lock (click-through) / unlock the frame")
+    print("  |cffffff00/mcc scale <0.5-3>|r — resize the counter (e.g. /mcc scale 1.5)")
     print("  |cffffff00/mcc resetpos|r — move the frame back to its default position")
     print("  |cffffff00/mcc currency|r — toggle counting via the hidden tracker currency (experimental)")
 end
@@ -445,10 +499,21 @@ local function RegisterSlashCommands()
     SLASH_MISLAIDCURIOSITYCOUNTER1 = "/mcc"
     SLASH_MISLAIDCURIOSITYCOUNTER2 = "/mislaidcuriositycounter"
     SlashCmdList["MISLAIDCURIOSITYCOUNTER"] = function(msg)
-        local cmd = strtrim(msg or ""):lower()
+        local cmd, rest = strtrim(msg or ""):match("^(%S*)%s*(.*)$")
+        cmd = (cmd or ""):lower()
         if cmd == "" then
             ShowStatus()
             PrintUsage()
+        elseif cmd == "scale" then
+            local value = tonumber(rest)
+            if not value then
+                Print("Current scale: |cffffff00" .. (db.scale or 1) .. "|r — usage: /mcc scale 0.5-3 (e.g. /mcc scale 1.5).")
+            else
+                if value < 0.5 then value = 0.5 elseif value > 3 then value = 3 end
+                db.scale = value
+                ApplyScale()
+                Print("Counter scale set to |cffffff00" .. db.scale .. "|r.")
+            end
         elseif cmd == "reset" then
             if state.inDelve and db.currentRun then
                 db.currentRun.count = 0
@@ -504,6 +569,9 @@ local function RegisterGameEvents(self)
     self:RegisterEvent("LOOT_CLOSED")
     self:RegisterEvent("CHAT_MSG_LOOT")
     self:RegisterEvent("CURRENCY_DISPLAY_UPDATE")
+    -- Debug-only taps: cheap no-ops unless /mcc debug is on inside a delve.
+    self:RegisterEvent("CHAT_MSG_CURRENCY")
+    self:RegisterUnitEvent("UNIT_SPELLCAST_SUCCEEDED", "player")
     -- Newer events, gated so a future client rename cannot error the addon.
     local isValid = C_EventUtils and C_EventUtils.IsEventValid
     if not isValid or C_EventUtils.IsEventValid("WALK_IN_DATA_UPDATE") then
@@ -553,6 +621,23 @@ frame:SetScript("OnEvent", function(self, event, ...)
         OnChatMsgLoot(...)
     elseif event == "CURRENCY_DISPLAY_UPDATE" then
         OnCurrencyUpdate(...)
+    elseif event == "CHAT_MSG_CURRENCY" then
+        -- Calibration: reveals grants delivered as currency instead of items.
+        if state.inDelve and db.debug then
+            local text = ...
+            if CanAccess(text) then
+                DebugPrint("currency msg: " .. tostring(text))
+            end
+        end
+    elseif event == "UNIT_SPELLCAST_SUCCEEDED" then
+        -- Calibration: reveals a countable pickup spell, if one exists. Noisy
+        -- in combat — toggle debug right before walking over a curiosity.
+        if state.inDelve and db.debug then
+            local _, _, spellID = ...
+            if CanAccess(spellID) then
+                DebugPrint("player cast: " .. tostring(spellID))
+            end
+        end
     elseif event == "SCENARIO_COMPLETED" then
         if state.inDelve then
             state.completedAt = GetTime()

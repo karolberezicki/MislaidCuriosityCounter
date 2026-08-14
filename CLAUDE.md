@@ -13,14 +13,14 @@ Single-file Lua addon (`MislaidCuriosityCounter.lua`) with no external dependenc
 Counting modes are mutually exclusive (`db.countMode`): **loot** (default, S1+S2) or **currency** (S3 escape hatch, `/mcc currency`). No cross-source dedup is needed because of the exclusivity.
 
 - **S1 — manual loot:** on BOTH `LOOT_READY` and `LOOT_OPENED` (READY can double-fire; fast-loot addons can clear slots before OPENED — scanning both idempotently makes ordering irrelevant), scan `GetLootSourceInfo(slot)` (alternating `<guid, quantity>` pairs), parse GameObject GUIDs, match objectID against `MISLAID_OBJECT_IDS`, dedup via the per-run `seen` GUID set. The set is **persisted in SavedVariables** so a reopened half-looted curiosity can't double-count even across `/reload`.
-- **S2 — Dundun's Favor contact pickup:** self `CHAT_MSG_LOOT` (arg 12 == player GUID) → itemID from `item:(%d+)` → count if in `CHUNK_ITEM_IDS` (Chunk of Companion Experience — what a contact-consumed curiosity grants). Suppressed while a loot window is open (flag trusted max 15s without loot events) or within 2.5s of the last loot-window activity (`LOOT_READY/OPENED/SLOT_CLEARED/CLOSED` all stamp it) — this keeps window-looted chunks (curiosities counted by S1, Sturdy Chests) out. Also suppressed 5s after `SCENARIO_COMPLETED` (end-of-run ceremony guard). Deliberately NO S2-vs-S2 dedup: every qualifying message is one pickup. Known limitation: a contact pickup during an unrelated open loot window is swallowed (−1); the S3 debug warning surfaces it.
-- **S3 — hidden tracker currency 3253** ("EVERGREEN Delves - Tracker - Mislaid Curiosity - Weekly Cap"): in loot mode it is a debug cross-check — a positive delta with no S1/S2 count in the last 1.5s prints a **missed-pickup warning** (the main calibration tool). In currency mode it IS the counter (weekly-capped and possibly bountiful-only, hence not the default).
+- **S2 — Dundun's Favor contact pickup:** self `CHAT_MSG_LOOT` (arg 12 == player GUID) → itemID from `item:(%d+)` → count if in `CHUNK_ITEM_IDS` (Chunk of Companion Experience — what a contact-consumed curiosity grants; 254757 is the Midnight item, 22807x the TWW ones) **or** the link's display name contains `CHUNK_NAME_SUBSTRING` ("Companion Experience" — catches unknown quality/patch variants on English clients). Suppressed while a loot window is open (flag trusted max 15s without loot events) or within 2.5s of the last loot-window activity (`LOOT_READY/OPENED/SLOT_CLEARED/CLOSED` all stamp it) — this keeps window-looted chunks (curiosities counted by S1, Sturdy Chests) out. Also suppressed 5s after `SCENARIO_COMPLETED` (end-of-run ceremony guard) and within 3s of a tracker-fallback count (cross-signal dedup). Deliberately NO S2-vs-S2 dedup: every qualifying message is one pickup.
+- **S3 — hidden tracker currency 3253** ("EVERGREEN Delves - Tracker - Mislaid Curiosity - Weekly Cap"): in loot mode it is a **self-healing fallback** — a positive delta with no S1/S2 count in the last `CROSS_SIGNAL_DEDUP_SECONDS` (3s) is counted itself (covers unknown object/item IDs and pickups that emit no client loot event); a delta right after an S1/S2 count is ignored as the same pickup, and S2 symmetrically ignores chunk messages within 3s of a tracker count. Order-independent: whichever signal lands first wins. In currency mode it is the ONLY counter (weekly-capped and possibly bountiful-only, hence not the default). Residual risk either way: a tracker tick delayed >3s past its loot event counts twice; caps/bountiful gating can silence the fallback — debug logs every tick and every suppression.
 
 ### Run lifecycle
 `EvaluateDelveState()` diffs the predicate against `state.inDelve` and dispatches `OnDelveEntered`/`OnDelveLeft` on transitions only (idempotent). On entry: restore `db.currentRun` ONLY when the last `PLAYER_ENTERING_WORLD` (<10s ago) had `isReloadingUi` or `isInitialLogin` AND `currentRun.instanceMapID` matches — i.e. reload/relog inside this delve. Every other entry resets (user-chosen literal rule: stepping out and straight back in resets too). On exit: hide frame; `currentRun` stays in SV (enables the relog restore; next entry overwrites).
 
 ### Counter frame
-Plain `CreateFrame`, icon (chunk item icon with static fallback) + count text, drag-to-move with position in `db.pos` (`SetDontSavePosition(true)` + `SetUserPlaced(false)` keep layout-local.txt from fighting the SV restore), `/mcc lock` = `EnableMouse(false)` (click-through). Show/Hide driven exclusively by the run lifecycle — never visible outside delves.
+Plain `CreateFrame`, icon (chunk item icon with static fallback) + count text, drag-to-move with position in `db.pos` (`SetDontSavePosition(true)` + `SetUserPlaced(false)` keep layout-local.txt from fighting the SV restore), `/mcc lock` = `EnableMouse(false)` (click-through), `/mcc scale 0.5-3` = `SetScale` via `db.scale` (multiplies with global UI scale; users on heavily scaled-down UIs bump it up). Show/Hide driven exclusively by the run lifecycle — never visible outside delves.
 
 ## Event flow
 1. `ADDON_LOADED` → `InitDB()`, `CreateUI()`, register game events (`WALK_IN_DATA_UPDATE`/`SCENARIO_COMPLETED` gated by `C_EventUtils.IsEventValid` + pcall)
@@ -45,15 +45,17 @@ Plain `CreateFrame`, icon (chunk item icon with static fallback) + count text, d
 ## Data tables & calibration
 12.1 game data (Midnight) is partly unverifiable outside the game; the addon ships with known IDs and a calibration mode:
 - `MISLAID_OBJECT_IDS` — known: 455914. New Midnight variants: `/mcc debug`, loot one, read the "loot source" line, add the 6th GUID field.
-- `CHUNK_ITEM_IDS` — known: 228071/228072/228073. New variants: debug prints every self-loot itemID in delves. Nonexistent IDs in the table are harmless.
-- The **missed-pickup warning** (tracker currency ticked, nothing counted within 1.5s) fires unprompted in debug mode — it means an unknown object/item ID was involved.
-- Tunables at the top: `LOOT_WINDOW_SUPPRESS_SECONDS` (2.5), `COMPLETION_SUPPRESS_SECONDS` (5), `PEW_CONTEXT_SECONDS` (10).
+- `CHUNK_ITEM_IDS` — known: 228071/228072/228073 (TWW), 254757 (Midnight). New variants: debug prints every self-loot itemID+name in delves, and `CHUNK_NAME_SUBSTRING` catches them by name anyway on English clients. Nonexistent IDs in the table are harmless.
+- Unknown IDs no longer lose counts — the tracker fallback (S3) counts them and debug prints "counted via tracker fallback"; use the surrounding debug lines to fold the real IDs into the tables.
+- Debug also taps `CHAT_MSG_CURRENCY` and player `UNIT_SPELLCAST_SUCCEEDED` (delve+debug only) plus ALL currency deltas in delves — for discovering how a pickup announces itself if both loot chat and tracker stay silent.
+- Tunables at the top: `LOOT_WINDOW_SUPPRESS_SECONDS` (2.5), `COMPLETION_SUPPRESS_SECONDS` (5), `CROSS_SIGNAL_DEDUP_SECONDS` (3), `PEW_CONTEXT_SECONDS` (10).
 
 ## Slash commands
 - `/mcc` (or `/mislaidcuriositycounter`) — status + live detection diagnostic (instanceType, difficultyID, IsPartyWalkIn, instanceMapID, mode/debug/lock)
 - `/mcc reset` — reset the current run (outside a delve: clear the stored run)
 - `/mcc debug` — toggle calibration logging
 - `/mcc lock` / `unlock` — click-through toggle
+- `/mcc scale <0.5-3>` — resize the counter frame (persisted)
 - `/mcc resetpos` — restore default frame position
 - `/mcc currency` — toggle experimental tracker-currency counting mode
 
