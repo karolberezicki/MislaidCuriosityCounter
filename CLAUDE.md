@@ -4,10 +4,10 @@
 Counts the Mislaid Curiosities collected during a delve run. The counter frame is visible only inside delves, resets on every delve entry (a `/reload` or relog inside the delve restores the count — that is not an entry), and counts both normal click-to-loot pickups and walk-over pickups made with the Dundun's Favor curio (Midnight Season 2), which consumes curiosities on contact without a loot window.
 
 ## Architecture
-Single-file Lua addon (`MislaidCuriosityCounter.lua`) with no external dependencies. Target: WoW 12.1.0 (Interface 120100).
+Single-file Lua addon (`MislaidCuriosityCounter.lua`) with no external dependencies. Target: WoW 12.1.7 (Interface 120107).
 
 ### Delve detection
-`GetDelveStatus()` predicate: `instanceType == "scenario"` AND (`difficultyID == DifficultyUtil.ID.Delves` (208) OR `C_PartyInfo.IsPartyWalkIn()`). The scenario gate is mandatory — `IsPartyWalkIn()` is also true in follower dungeons. Transitions are evaluated on a delay: `PLAYER_MAP_CHANGED`/`WALK_IN_DATA_UPDATE` go through a 0.5s latest-wins token debounce (`ScheduleEvaluate`) because `IsPartyWalkIn()` still returns true momentarily after leaving a delve (pattern taken from Plumber's delve module); `PLAYER_ENTERING_WORLD` evaluates immediately plus direct re-checks at 0.5/1/3s (bypassing the token so event bursts can't cancel them) because map data lags loading screens.
+`GetDelveStatus()` predicate: `instanceType == "scenario"` AND (`difficultyID == 208` OR (`C_PartyInfo.IsPartyWalkIn()` AND NOT `C_DelvesUI.HasActiveTale()`)). The scenario gate is mandatory — `IsPartyWalkIn()` is also true in follower dungeons. The Tale guard (`IsInTale()`, 12.1.7) is only consulted on the walk-in branch: Tales run on the delve framework (tiered entrance, delve difficulty picker) but the scenario maps added in 12.1.7 use difficulty 12, and Blizzard's scenario tracker uses `HasActiveTale()` to tell a Tale from a delve. A real delve returns on 208 first, so the guard can never hide one. Transitions are evaluated on a delay: `PLAYER_MAP_CHANGED`/`WALK_IN_DATA_UPDATE` go through a 0.5s latest-wins token debounce (`ScheduleEvaluate`) because `IsPartyWalkIn()` still returns true momentarily after leaving a delve (pattern taken from Plumber's delve module); `PLAYER_ENTERING_WORLD` evaluates immediately plus direct re-checks at 0.5/1/3s (bypassing the token so event bursts can't cancel them) because map data lags loading screens.
 
 ### Counting pipeline — three signals, one sink (`AddCuriosity`)
 Counting modes are mutually exclusive (`db.countMode`): **loot** (default, S1+S2) or **currency** (S3 escape hatch, `/mcc currency`). No cross-source dedup is needed because of the exclusivity.
@@ -37,7 +37,7 @@ Plain `CreateFrame`, icon (chunk item icon with static fallback) + count text, d
 - **Midnight secret values:** `issecretvalue`/`canaccessvalue` shimmed at the top; every externally-supplied payload we compare (chat text/guid, loot GUIDs, currency args) goes through `CanAccess()` first.
 - **`C_PartyInfo.IsPartyWalkIn()` quirks:** true in follower dungeons (hence the scenario gate); still true momentarily after leaving a delve (hence the 0.5s debounce). `C_DelvesUI.HasActiveDelve` was rejected by Plumber for failing on relog inside a delve — same reasoning here.
 - **`CURRENCY_DISPLAY_UPDATE`** payload: `currencyID, quantity, quantityChange, quantityGainSource, quantityLostSource`; also fires payloadless as a full refresh — guard nils.
-- **Delve difficultyID** resolves as `DifficultyUtil.ID.Delves or 208` so a Blizzard renumber self-heals; `/mcc` prints the live triple for verification.
+- **Delve difficultyID** is 208 (Difficulty DB2, TWW through 12.1.7). The code reads `DifficultyUtil.ID.Delves or 208`, but `DifficultyUtil.ID` has no `Delves` key (checked 12.1.0–12.1.7), so the literal 208 is what applies; `/mcc` prints the live values for verification.
 
 ## Critical Lua pattern
 **Declare all shared `local` variables at the top of the file.** Lua closures capture locals in scope at function definition time. A function defined on line 100 cannot see a `local` declared on line 200 — it silently reads a global (nil) instead. (Same rule as LastMount; runtime flags live in the single top-level `state` table.)
@@ -51,7 +51,7 @@ Plain `CreateFrame`, icon (chunk item icon with static fallback) + count text, d
 - Tunables at the top: `LOOT_WINDOW_SUPPRESS_SECONDS` (2.5), `COMPLETION_SUPPRESS_SECONDS` (5), `CROSS_SIGNAL_DEDUP_SECONDS` (3), `PEW_CONTEXT_SECONDS` (10).
 
 ## Slash commands
-- `/mcc` (or `/mislaidcuriositycounter`) — status + live detection diagnostic (instanceType, difficultyID, IsPartyWalkIn, instanceMapID, mode/debug/lock)
+- `/mcc` (or `/mislaidcuriositycounter`) — status + live detection diagnostic (instanceType, difficultyID, instanceMapID, IsPartyWalkIn, HasActiveTale, mode/scale/debug/lock)
 - `/mcc reset` — reset the current run (outside a delve: clear the stored run)
 - `/mcc debug` — toggle calibration logging
 - `/mcc lock` / `unlock` — click-through toggle
@@ -60,6 +60,7 @@ Plain `CreateFrame`, icon (chunk item icon with static fallback) + count text, d
 - `/mcc currency` — toggle experimental tracker-currency counting mode
 
 ## Files
-- `MislaidCuriosityCounter/MislaidCuriosityCounter.toc` — addon metadata, Interface: 120100 (12.1.0)
+- `MislaidCuriosityCounter/MislaidCuriosityCounter.toc` — addon metadata, Interface: 120107 (12.1.7)
 - `MislaidCuriosityCounter/MislaidCuriosityCounter.lua` — all logic in one file
+- `assets/CHANGELOG.md` — full release history, newest first, `## <version> (<date>)` headings with user-facing bullets; add an entry with every `## Version` bump
 - `release.ps1` — zips the inner folder as `MislaidCuriosityCounter_<## Version>.zip` (requires the inner folder to keep the outer folder's name)

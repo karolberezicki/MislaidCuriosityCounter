@@ -73,8 +73,10 @@ local CHUNK_NAME_SUBSTRING = "Companion Experience"
 -- "currency" mode (/mcc currency) if loot-based detection ever breaks in a patch.
 local CURIOSITY_TRACKER_CURRENCY = 3253
 
--- Delves difficultyID; 208 as of TWW/Midnight. Reading DifficultyUtil first
--- self-heals if Blizzard ever renumbers it.
+-- Delves difficultyID: 208 in the Difficulty table (TWW through 12.1.7).
+-- DifficultyUtil.ID has no Delves key (checked 12.1.0-12.1.7), so the 208
+-- fallback is what actually applies; the lookup only matters if Blizzard
+-- ever adds the key.
 local DELVE_DIFFICULTY_ID = (DifficultyUtil and DifficultyUtil.ID and DifficultyUtil.ID.Delves) or 208
 
 -- Chunk chat messages that belong to a loot window (curiosity looted normally,
@@ -160,6 +162,16 @@ end
 -- AFTER leaving a delve, so transitions are only evaluated on a delay.
 -- difficultyID is checked first: it is authoritative when present, and makes
 -- detection independent of the walk-in API on relog edge cases.
+
+-- Tales (new in 12.1.7) run on the delve framework: tiered entrance and the
+-- delve difficulty picker. The scenario maps added in 12.1.7 use difficulty
+-- 12 ("Normal Scenario"), not 208, so only the walk-in fallback could take a
+-- Tale for a delve. Blizzard's scenario tracker tells the two apart with
+-- C_DelvesUI.HasActiveTale(); nil when the API is missing.
+local function IsInTale()
+    return C_DelvesUI and C_DelvesUI.HasActiveTale and C_DelvesUI.HasActiveTale() == true
+end
+
 local function GetDelveStatus()
     local _, instanceType, difficultyID, _, _, _, _, instanceMapID = GetInstanceInfo()
     if instanceType ~= "scenario" then
@@ -167,6 +179,11 @@ local function GetDelveStatus()
     end
     if difficultyID == DELVE_DIFFICULTY_ID then
         return true, instanceMapID
+    end
+    -- After the 208 check on purpose: a real delve has already returned, so
+    -- the Tale guard can only ever reject a non-208 walk-in scenario.
+    if IsInTale() then
+        return false, instanceMapID
     end
     local walkIn = C_PartyInfo and C_PartyInfo.IsPartyWalkIn and C_PartyInfo.IsPartyWalkIn()
     return walkIn == true, instanceMapID
@@ -477,7 +494,8 @@ local function ShowStatus()
     print("  Instance: " .. tostring(name) .. " (type " .. tostring(instanceType)
         .. ", difficultyID " .. tostring(difficultyID)
         .. ", instanceMapID " .. tostring(instanceMapID)
-        .. ", IsPartyWalkIn " .. tostring(walkIn) .. ")")
+        .. ", IsPartyWalkIn " .. tostring(walkIn)
+        .. ", HasActiveTale " .. tostring(IsInTale()) .. ")")
     print("  Mode: |cffffff00" .. db.countMode .. "|r"
         .. "   Scale: |cffffff00" .. (db.scale or 1) .. "|r"
         .. "   Debug: " .. (db.debug and "|cff00ff00on|r" or "|cff888888off|r")
